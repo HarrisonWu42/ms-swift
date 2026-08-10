@@ -300,6 +300,39 @@ class LLavaTemplate(Template):
         return res
 
 
+class LlavaOnevisionQwenTemplate(LLavaTemplate):
+    """Image-only template for original LLaVA-OneVision Qwen2 checkpoints."""
+    use_model = False
+
+    def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
+        images = inputs.images or []
+        num_images = len(images)
+        if num_images != 1:
+            raise ValueError('`llava_onevision_qwen` requires exactly one image per sample; '
+                             f'received {num_images}. Multi-image and text-only samples are not supported.')
+        # Do not delegate image processing to LLavaTemplate: eager/cached dataset
+        # preprocessing temporarily clears template.model to avoid serializing weights.
+        encoded = Template._encode(self, inputs)
+        from llava.mm_utils import process_images
+        images_tensor = process_images(images, self.processor.image_processor, self.model_info.config)
+        encoded['images'] = images_tensor.to(self.model_info.torch_dtype).squeeze(0)
+        encoded['image_sizes'] = [image.size for image in images]
+        return encoded
+
+    def _data_collator(self, batch: List[Dict[str, Any]], *, padding_to: Optional[int] = None) -> Dict[str, Any]:
+        for sample_idx, sample in enumerate(batch):
+            image_sizes = sample.get('image_sizes')
+            num_images = 0 if image_sizes is None else len(image_sizes)
+            if num_images != 1:
+                raise ValueError('`llava_onevision_qwen` requires exactly one image per sample; '
+                                 f'batch sample {sample_idx} contains {num_images}.')
+        res = super()._data_collator(batch, padding_to=padding_to)
+        # LLaVA-NeXT zips the per-sample embeddings with this list. Omitting it uses
+        # the model's one-element default and silently truncates micro-batches > 1.
+        res['modalities'] = ['image'] * len(batch)
+        return res
+
+
 register_template(LlavaMistralTemplateMeta(MLLMTemplateType.llava1_6_mistral, template_cls=LLavaTemplate))
 
 register_template(ChatmlTemplateMeta(MLLMTemplateType.llava1_6_yi, template_cls=LLavaTemplate))
@@ -315,6 +348,10 @@ register_template(
     ))
 
 register_template(QwenTemplateMeta(MLLMTemplateType.llava_next_qwen, template_cls=LLavaTemplate, agent_template=None))
+
+register_template(
+    QwenTemplateMeta(
+        MLLMTemplateType.llava_onevision_qwen, template_cls=LlavaOnevisionQwenTemplate, agent_template=None))
 
 
 class LLavaOneVision1_5Template(Template):

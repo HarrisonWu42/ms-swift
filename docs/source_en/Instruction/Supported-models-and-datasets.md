@@ -728,6 +728,25 @@ The table below introduces the models integrated with ms-swift:
 
 
 ### Multimodal large models
+
+> **Original LLaVA-OneVision checkpoints:** `llava_onevision_qwen` currently supports image inputs only and requires
+> both exactly one image per sample and `--local_repo_path <path-to-LLaVA-NeXT>` pointing to a compatible LLaVA-NeXT
+> source checkout. The original
+> `llava-onevision-qwen2-0.5b-ov` and `llava-onevision-qwen2-7b-ov` directory names are detected automatically. If the
+> checkpoint directory was renamed, also pass `--model_type llava_onevision_qwen`. For video inputs, use the
+> HF-converted `llava_onevision_hf` model type instead.
+
+After installing the compatible LLaVA-NeXT source and its dependencies, invoke image SFT for an original checkpoint
+as follows (environment installation remains a user operation):
+
+```shell
+swift sft \
+  --model /path/to/llava-onevision-qwen2-7b-ov \
+  --model_type llava_onevision_qwen \
+  --local_repo_path /path/to/LLaVA-NeXT \
+  --dataset /path/to/image-sft.jsonl
+```
+
 | Model ID | Model Type | Default Template | Default Agent Template | Requires | Support Megatron | Tags | HF Model ID |
 | -------- | -----------| ---------------- | ---------------------- | -------- | ---------------- | ---- | ----------- |
 |[Qwen/Qwen-VL-Chat](https://modelscope.cn/models/Qwen/Qwen-VL-Chat)|qwen_vl|qwen_vl||-|&#x2718;|vision|[Qwen/Qwen-VL-Chat](https://huggingface.co/Qwen/Qwen-VL-Chat)|
@@ -1037,6 +1056,8 @@ The table below introduces the models integrated with ms-swift:
 |[AI-ModelScope/llava-v1.6-34b](https://modelscope.cn/models/AI-ModelScope/llava-v1.6-34b)|llava1_6_yi|llava1_6_yi||transformers>=4.34|&#x2718;|vision|[liuhaotian/llava-v1.6-34b](https://huggingface.co/liuhaotian/llava-v1.6-34b)|
 |[AI-ModelScope/llava-next-72b](https://modelscope.cn/models/AI-ModelScope/llava-next-72b)|llava_next_qwen|llava_next_qwen||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llava-next-72b](https://huggingface.co/lmms-lab/llava-next-72b)|
 |[AI-ModelScope/llava-next-110b](https://modelscope.cn/models/AI-ModelScope/llava-next-110b)|llava_next_qwen|llava_next_qwen||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llava-next-110b](https://huggingface.co/lmms-lab/llava-next-110b)|
+|[lmms-lab/llava-onevision-qwen2-0.5b-ov](https://modelscope.cn/models/lmms-lab/llava-onevision-qwen2-0.5b-ov)|llava_onevision_qwen|llava_onevision_qwen||transformers>=4.42|&#x2718;|vision|[lmms-lab/llava-onevision-qwen2-0.5b-ov](https://huggingface.co/lmms-lab/llava-onevision-qwen2-0.5b-ov)|
+|[lmms-lab/llava-onevision-qwen2-7b-ov](https://modelscope.cn/models/lmms-lab/llava-onevision-qwen2-7b-ov)|llava_onevision_qwen|llava_onevision_qwen||transformers>=4.42|&#x2718;|vision|[lmms-lab/llava-onevision-qwen2-7b-ov](https://huggingface.co/lmms-lab/llava-onevision-qwen2-7b-ov)|
 |[AI-ModelScope/llama3-llava-next-8b](https://modelscope.cn/models/AI-ModelScope/llama3-llava-next-8b)|llama3_llava_next|llama3_llava_next||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llama3-llava-next-8b](https://huggingface.co/lmms-lab/llama3-llava-next-8b)|
 |[lmms-lab/LLaVA-OneVision-1.5-4B-Instruct](https://modelscope.cn/models/lmms-lab/LLaVA-OneVision-1.5-4B-Instruct)|llava_onevision1_5|llava_onevision1_5||transformers>=4.53.0, qwen_vl_utils|&#x2714;|vision|[lmms-lab/LLaVA-OneVision-1.5-4B-Instruct](https://huggingface.co/lmms-lab/LLaVA-OneVision-1.5-4B-Instruct)|
 |[lmms-lab/LLaVA-OneVision-1.5-8B-Instruct](https://modelscope.cn/models/lmms-lab/LLaVA-OneVision-1.5-8B-Instruct)|llava_onevision1_5|llava_onevision1_5||transformers>=4.53.0, qwen_vl_utils|&#x2714;|vision|[lmms-lab/LLaVA-OneVision-1.5-8B-Instruct](https://huggingface.co/lmms-lab/LLaVA-OneVision-1.5-8B-Instruct)|

@@ -727,6 +727,23 @@
 
 
 ### 多模态大模型
+
+> **原版 LLaVA-OneVision checkpoint：** `llava_onevision_qwen` 当前仅支持每个样本恰好一张图像，且必须使用
+> `--local_repo_path <LLaVA-NeXT源码路径>` 指向兼容的 LLaVA-NeXT 源码。保留
+> `llava-onevision-qwen2-0.5b-ov` 或 `llava-onevision-qwen2-7b-ov` 目录名时可自动识别模型类型；如果重命名了
+> checkpoint 目录，请同时传入 `--model_type llava_onevision_qwen`。视频输入请使用 HF 转换版的
+> `llava_onevision_hf`。
+
+安装兼容版 LLaVA-NeXT 源码及其依赖后，原版 checkpoint 的图像 SFT 调用方式如下（环境安装由用户执行）：
+
+```shell
+swift sft \
+  --model /path/to/llava-onevision-qwen2-7b-ov \
+  --model_type llava_onevision_qwen \
+  --local_repo_path /path/to/LLaVA-NeXT \
+  --dataset /path/to/image-sft.jsonl
+```
+
 | Model ID | Model Type | Default Template | Default Agent Template | Requires | Support Megatron | Tags | HF Model ID |
 | -------- | -----------| ---------------- | ---------------------- | -------- | ---------------- | ---- | ----------- |
 |[Qwen/Qwen-VL-Chat](https://modelscope.cn/models/Qwen/Qwen-VL-Chat)|qwen_vl|qwen_vl||-|&#x2718;|vision|[Qwen/Qwen-VL-Chat](https://huggingface.co/Qwen/Qwen-VL-Chat)|
@@ -1036,6 +1053,8 @@
 |[AI-ModelScope/llava-v1.6-34b](https://modelscope.cn/models/AI-ModelScope/llava-v1.6-34b)|llava1_6_yi|llava1_6_yi||transformers>=4.34|&#x2718;|vision|[liuhaotian/llava-v1.6-34b](https://huggingface.co/liuhaotian/llava-v1.6-34b)|
 |[AI-ModelScope/llava-next-72b](https://modelscope.cn/models/AI-ModelScope/llava-next-72b)|llava_next_qwen|llava_next_qwen||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llava-next-72b](https://huggingface.co/lmms-lab/llava-next-72b)|
 |[AI-ModelScope/llava-next-110b](https://modelscope.cn/models/AI-ModelScope/llava-next-110b)|llava_next_qwen|llava_next_qwen||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llava-next-110b](https://huggingface.co/lmms-lab/llava-next-110b)|
+|[lmms-lab/llava-onevision-qwen2-0.5b-ov](https://modelscope.cn/models/lmms-lab/llava-onevision-qwen2-0.5b-ov)|llava_onevision_qwen|llava_onevision_qwen||transformers>=4.42|&#x2718;|vision|[lmms-lab/llava-onevision-qwen2-0.5b-ov](https://huggingface.co/lmms-lab/llava-onevision-qwen2-0.5b-ov)|
+|[lmms-lab/llava-onevision-qwen2-7b-ov](https://modelscope.cn/models/lmms-lab/llava-onevision-qwen2-7b-ov)|llava_onevision_qwen|llava_onevision_qwen||transformers>=4.42|&#x2718;|vision|[lmms-lab/llava-onevision-qwen2-7b-ov](https://huggingface.co/lmms-lab/llava-onevision-qwen2-7b-ov)|
 |[AI-ModelScope/llama3-llava-next-8b](https://modelscope.cn/models/AI-ModelScope/llama3-llava-next-8b)|llama3_llava_next|llama3_llava_next||transformers>=4.42, av|&#x2718;|vision|[lmms-lab/llama3-llava-next-8b](https://huggingface.co/lmms-lab/llama3-llava-next-8b)|
 |[lmms-lab/LLaVA-OneVision-1.5-4B-Instruct](https://modelscope.cn/models/lmms-lab/LLaVA-OneVision-1.5-4B-Instruct)|llava_onevision1_5|llava_onevision1_5||transformers>=4.53.0, qwen_vl_utils|&#x2714;|vision|[lmms-lab/LLaVA-OneVision-1.5-4B-Instruct](https://huggingface.co/lmms-lab/LLaVA-OneVision-1.5-4B-Instruct)|
 |[lmms-lab/LLaVA-OneVision-1.5-8B-Instruct](https://modelscope.cn/models/lmms-lab/LLaVA-OneVision-1.5-8B-Instruct)|llava_onevision1_5|llava_onevision1_5||transformers>=4.53.0, qwen_vl_utils|&#x2714;|vision|[lmms-lab/LLaVA-OneVision-1.5-8B-Instruct](https://huggingface.co/lmms-lab/LLaVA-OneVision-1.5-8B-Instruct)|

@@ -199,6 +199,7 @@ class MLLMModelType:
     llava1_6_mistral = 'llava1_6_mistral'
     llava1_6_yi = 'llava1_6_yi'
     llava_next_qwen = 'llava_next_qwen'
+    llava_onevision_qwen = 'llava_onevision_qwen'
     llama3_llava_next = 'llama3_llava_next'
     llava_onevision1_5 = 'llava_onevision1_5'
 

@@ -239,6 +239,11 @@ def get_multimodal_target_regex(
         if sub_module is None:
             logger.warning(f'module: {module} is None')
             continue
+        # Some multimodal aligners include learned standalone parameters (for example,
+        # LLaVA-OneVision's image_newline). They are useful freeze prefixes for full
+        # fine-tuning, but PEFT can only attach adapters to nn.Module instances.
+        if not isinstance(sub_module, nn.Module):
+            continue
         if isinstance(sub_module, nn.Linear) and module.endswith('lm_head'):
             target_modules = []
         else:

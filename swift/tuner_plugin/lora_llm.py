@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 
 def is_vit_aligner_param(model_arch, parameter_name: str) -> bool:
     for module_prefix in model_arch.vision_tower + model_arch.aligner:
-        if f'.{module_prefix}.' in parameter_name:
+        if (parameter_name == module_prefix or parameter_name.endswith(f'.{module_prefix}')
+                or f'.{module_prefix}.' in parameter_name):
             return True
     return False
 

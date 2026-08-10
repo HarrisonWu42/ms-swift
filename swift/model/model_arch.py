@@ -51,6 +51,7 @@ class MLLMModelArch:
 
     llava_llama = 'llava_llama'
     llava_mistral = 'llava_mistral'
+    llava_qwen = 'llava_qwen'
 
     xcomposer = 'xcomposer'
     internvl = 'internvl'
@@ -370,6 +371,14 @@ register_model_arch(
         MLLMModelArch.llava_mistral,
         language_model='model.layers',
         aligner='model.mm_projector',
+        vision_tower='model.vision_tower',
+    ))
+
+register_model_arch(
+    MultiModelKeys(
+        MLLMModelArch.llava_qwen,
+        language_model=['model.layers', 'model.embed_tokens', 'model.norm', 'lm_head'],
+        aligner=['model.mm_projector', 'model.vision_resampler', 'model.image_newline'],
         vision_tower='model.vision_tower',
     ))
 

@@ -1,4 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib
+import os
 import sys
 from functools import wraps
 from transformers import PretrainedConfig, PreTrainedModel
@@ -417,6 +419,113 @@ register_model(
         requires=['transformers>=4.42', 'av'],
         tags=['vision'],
         model_arch=None))
+
+
+class LlavaOnevisionQwenLoader(ModelLoader):
+    """Load the original (non-HF-converted) LLaVA-OneVision Qwen2 checkpoints.
+
+    These checkpoints depend on the architecture implementation in LLaVA-NeXT. The
+    repository is deliberately supplied through ``local_repo_path`` so ms-swift does
+    not silently clone a different revision at runtime.
+
+    The associated template currently requires exactly one image per sample. Use
+    ``llava_onevision_hf`` for the Transformers-native image/video implementation.
+    """
+
+    def _prepare_local_repo(self) -> str:
+        local_repo_path = self.local_repo_path
+        if not local_repo_path:
+            raise ValueError('`llava_onevision_qwen` requires `--local_repo_path` to point to a compatible '
+                             'LLaVA-NeXT checkout.')
+        local_repo_path = os.path.abspath(os.path.expanduser(local_repo_path))
+        if not os.path.isdir(os.path.join(local_repo_path, 'llava')):
+            raise ValueError(f'Invalid LLaVA-NeXT repository: {local_repo_path!r}. Expected a `llava` directory.')
+        loaded_llava = sys.modules.get('llava')
+        if loaded_llava is None:
+            # Import only the package while the checkout is visible. Keeping the
+            # repository root on sys.path would also expose its vendored packages
+            # (notably an old `trl`) to the rest of the ms-swift process.
+            sys.path.insert(0, local_repo_path)
+            try:
+                loaded_llava = importlib.import_module('llava')
+            finally:
+                if sys.path and sys.path[0] == local_repo_path:
+                    del sys.path[0]
+                else:
+                    # Be defensive if package initialization changed sys.path.
+                    try:
+                        sys.path.remove(local_repo_path)
+                    except ValueError:
+                        pass
+
+        if loaded_llava is not None:
+            loaded_path = getattr(loaded_llava, '__file__', None)
+            repo_path = os.path.normcase(os.path.realpath(local_repo_path))
+            try:
+                loaded_from_repo = loaded_path is not None and os.path.normcase(
+                    os.path.commonpath([os.path.realpath(loaded_path), repo_path])) == repo_path
+            except ValueError:
+                loaded_from_repo = False
+            if not loaded_from_repo:
+                raise RuntimeError(f'`llava` is already imported from {loaded_path!r}, outside the requested '
+                                   f'LLaVA-NeXT repository {local_repo_path!r}. Restart the process and load the '
+                                   'requested checkout before importing another `llava` package.')
+        return local_repo_path
+
+    def get_config(self, model_dir: str) -> PretrainedConfig:
+        self._prepare_local_repo()
+        # Do not use AutoConfig here. The original checkpoints declare model_type="llava",
+        # which recent Transformers maps to its unrelated native LlavaConfig.
+        from llava.model.language_model.llava_qwen import LlavaQwenConfig
+        self.auto_config_cls = LlavaQwenConfig
+        config = super().get_config(model_dir)
+        if not getattr(config, 'mm_vision_tower', None):
+            raise ValueError('The LLaVA-OneVision checkpoint config does not define `mm_vision_tower`.')
+        if not hasattr(config, 'max_sequence_length'):
+            config.max_sequence_length = 2048
+        return config
+
+    def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
+        self._prepare_local_repo()
+        from llava.model.language_model.llava_qwen import LlavaQwenForCausalLM
+        self.auto_model_cls = self.auto_model_cls or LlavaQwenForCausalLM
+
+        # In particular, keep config.mm_vision_tower from the checkpoint. OneVision uses
+        # SigLIP SO400M; replacing it with the CLIP tower used by older LLaVA releases
+        # changes both the projector dimensions and the learned model semantics.
+        model = super().get_model(model_dir, config, processor, model_kwargs)
+        vision_tower = model.get_vision_tower()
+        if vision_tower is None:
+            raise ValueError('The LLaVA-OneVision checkpoint does not define a vision tower.')
+        if not vision_tower.is_loaded:
+            device_map = model_kwargs.get('device_map')
+            if device_map is None:
+                device_map = str(model.device)
+            vision_tower.load_model(device_map=device_map)
+
+        _patch_llava(model)
+        tokenizer = self._get_tokenizer(processor)
+        model.resize_token_embeddings(len(tokenizer))
+        processor.image_processor = vision_tower.image_processor
+        return model
+
+
+register_model(
+    ModelMeta(
+        MLLMModelType.llava_onevision_qwen,
+        [
+            ModelGroup([
+                Model('lmms-lab/llava-onevision-qwen2-0.5b-ov', 'lmms-lab/llava-onevision-qwen2-0.5b-ov'),
+                Model('lmms-lab/llava-onevision-qwen2-7b-ov', 'lmms-lab/llava-onevision-qwen2-7b-ov'),
+            ], ),
+        ],
+        LlavaOnevisionQwenLoader,
+        template=TemplateType.llava_onevision_qwen,
+        architectures=['LlavaQwenForCausalLM'],
+        requires=['transformers>=4.42'],
+        tags=['vision'],
+        model_arch=ModelArch.llava_qwen,
+    ))
 
 
 class LlavaOnevisionLoader(ModelLoader):
