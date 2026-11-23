@@ -1,7 +1,8 @@
 # 用于 OmniSpeed 的 ms-swift
 
 本 fork 为 [OmniSpeed](https://github.com/EIT-NLP/OmniSpeed) 提供训练后端，
-基于上游 **ms-swift v4.4.0**，定制维护在 `comp-v4.4.0` 分支。
+基于上游 **ms-swift v4.4.0**，定制维护在 `wh/omnispeed` 分支。
+`comp-v4.4.0` 保留添加 OmniSpeed README 说明前的原始兼容适配。
 复现实验时使用 OmniSpeed 主仓固定的子模块提交。
 
 ## 本 fork 的改动

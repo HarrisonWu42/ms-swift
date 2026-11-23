@@ -2,7 +2,9 @@
 
 This fork supplies the training backend used by [OmniSpeed](https://github.com/EIT-NLP/OmniSpeed).
 It is based on upstream **ms-swift v4.4.0**; adaptations are maintained on
-`comp-v4.4.0`. Use the exact submodule commit pinned by your OmniSpeed checkout.
+`wh/omnispeed`. The `comp-v4.4.0` branch retains the original compatibility
+adaptation before the OmniSpeed README additions. Use the exact submodule commit
+pinned by your OmniSpeed checkout.
 
 ## What this fork adds
 
