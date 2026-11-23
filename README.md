@@ -1,3 +1,37 @@
+# ms-swift for OmniSpeed
+
+This fork supplies the training backend used by [OmniSpeed](https://github.com/EIT-NLP/OmniSpeed).
+It is based on upstream **ms-swift v4.4.0**; adaptations are maintained on
+`comp-v4.4.0`. Use the exact submodule commit pinned by your OmniSpeed checkout.
+
+## What this fork adds
+
+- Model loading, templates and LoRA integration for original LLaVA-OneVision Qwen checkpoints.
+- A required compatible LLaVA-NeXT source checkout and exactly one image per training sample.
+- Regression tests and [model-specific usage instructions](docs/source_en/Instruction/Supported-models-and-datasets.md).
+
+## Use with OmniSpeed
+
+Run from the **OmniSpeed repository root**, not this submodule:
+
+```bash
+git submodule update --init --recursive
+bash scripts/setup/install.sh OmniSpeed
+conda activate OmniSpeed
+```
+
+The main installer selects this fork and its companion LLaVA-NeXT source. Use the
+[OmniSpeed training guide](https://github.com/EIT-NLP/OmniSpeed/blob/main/docs/guides/1_run_training.zh.md)
+for platform training; installing upstream ms-swift alone does not include this fork's adaptation.
+
+## Upstream documentation
+
+The original README follows unchanged, including upstream authorship, citations and
+installation examples. The [license](LICENSE) is retained. For OmniSpeed, use the
+pinned installation above. [中文 fork 说明](README_CN.md)
+
+---
+
 # SWIFT (Scalable lightWeight Infrastructure for Fine-Tuning)
 
 <p align="center">
