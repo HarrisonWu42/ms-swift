@@ -764,6 +764,10 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                 return ['<|vision_start|><|image_pad|><|vision_end|>']
         elif media_type == 'audio':
             if self.mode != 'vllm':
+                if (self.version == 'omni_v2_5' and not inputs.videos
+                        and sampling_rate != self.processor.feature_extractor.sampling_rate):
+                    raise ValueError(f'Audio clip {index}: sampling_rate={sampling_rate} conflicts with '
+                                     f'processor sampling_rate={self.processor.feature_extractor.sampling_rate}')
                 inputs.audios[index] = load_audio(inputs.audios[index], sampling_rate)
             if self.version == 'omni_v2_5':
                 return ['<|audio_bos|><|AUDIO|><|audio_eos|>']
@@ -851,6 +855,15 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                 res += audio_token_id * (len(audio_token_indices) - audio_data_index)
             return res
 
+    @staticmethod
+    def _check_audio_pair(row, sample):
+        features = row.get('input_features')
+        mask = row.get('feature_attention_mask')
+        if (features is None or mask is None or features.ndim != 3 or mask.ndim != 2
+                or features.shape[::2] != mask.shape):
+            raise ValueError(f'Sample {sample}: mismatched input_features {getattr(features, "shape", None)} '
+                             f'and feature_attention_mask {getattr(mask, "shape", None)}')
+
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = Template._encode(self, inputs)
         inputs.audios = self._trim_omni_v3_audios(inputs.audios)
@@ -864,13 +877,43 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                 video_audios_mask.append(False)
         video_audios_mask = torch.tensor(video_audios_mask)
         do_resize = self.version == 'omni_v3'
+        processor_kwargs = {}
+        standalone = self.version == 'omni_v2_5' and not inputs.videos
+        if standalone:
+            sample = inputs.extra_kwargs.get('id', inputs.extra_kwargs.get('sample_id', '<unknown>'))
+        if standalone and inputs.audios:
+            extractor = processor.feature_extractor
+            hop = extractor.hop_length
+            for i, wave in enumerate(inputs.audios):
+                if np.ndim(wave) != 1 or not len(wave):
+                    raise ValueError(f'Sample {sample} clip {i}: expected nonempty mono audio, got {np.shape(wave)}')
+                if len(wave) <= 2 * hop:
+                    raise ValueError(f'Sample {sample} clip {i}: need at least {2 * hop + 1} samples '
+                                     f'for one audio token, got {len(wave)}')
+            # Omni forces padding to max_length. Disable truncation and use one hop-aligned width per call.
+            required = max(extractor.n_samples, max(map(len, inputs.audios)))
+            capacity = (required + hop - 1) // hop * hop
+            processor_kwargs['audio_kwargs'] = {'max_length': capacity, 'truncation': False}
         media_inputs = processor(
             text='',
             audio=inputs.audios or None,
             images=inputs.images or None,
             videos=inputs.videos or None,
             do_resize=do_resize,
-            return_tensors='pt')
+            return_tensors='pt',
+            **processor_kwargs)
+        if standalone and inputs.audios:
+            self._check_audio_pair(media_inputs, sample)
+            mask = media_inputs['feature_attention_mask']
+            expected = (len(inputs.audios), capacity // hop)
+            if mask.shape != expected:
+                raise ValueError(f'Sample {sample}: expected feature_attention_mask {expected}, got {mask.shape}')
+            positions = torch.arange(mask.shape[1], device=mask.device)
+            for i, wave in enumerate(inputs.audios):
+                frames = (len(wave) + hop - 1) // hop
+                if not torch.equal(mask[i], positions < frames):
+                    raise ValueError(f'Sample {sample} clip {i}: expected {frames} consecutive valid frames '
+                                     f'from the left, got {mask[i].sum().item()} valid frames')
         media_inputs.pop('input_ids')
         media_inputs.pop('attention_mask')
         media_inputs = to_float_dtype(media_inputs, self.model_info.torch_dtype)
@@ -884,6 +927,8 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
         else:
             audio_token_id = self._tokenize('<|AUDIO|>')
         idx_list = findall(input_ids, audio_token_id)
+        if standalone and len(idx_list) != len(inputs.audios):
+            raise ValueError(f'Sample {sample}: expected {len(inputs.audios)} audio placeholders, got {len(idx_list)}')
         feature_attention_mask = media_inputs.get('feature_attention_mask')
         if feature_attention_mask is not None:
             audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
@@ -1011,14 +1056,20 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
         video_second_per_grid = self.gather_list(batch, 'video_second_per_grid')
         if video_second_per_grid:
             res['video_second_per_grid'] = video_second_per_grid
+        if self.version == 'omni_v2_5':
+            for i, row in enumerate(batch):
+                if row.get('input_features') is not None or row.get('feature_attention_mask') is not None:
+                    self._check_audio_pair(row, i)
         input_features = [b['input_features'] for b in batch if b.get('input_features') is not None]
         feature_attention_mask = [
             b['feature_attention_mask'] for b in batch if b.get('feature_attention_mask') is not None
         ]
         if input_features:
-            if self.version == 'omni_v3':
+            if self.version in ('omni_v2_5', 'omni_v3'):
                 max_length = max(input_feature.shape[-1] for input_feature in input_features)
                 for i, input_feature in enumerate(input_features):
+                    if self.version == 'omni_v2_5' and input_feature.shape[-1] == max_length:
+                        continue
                     mask = feature_attention_mask[i]
                     input_features[i] = F.pad(input_feature, (0, max_length - input_feature.shape[-1]))
                     feature_attention_mask[i] = F.pad(mask, (0, max_length - mask.shape[-1]))
