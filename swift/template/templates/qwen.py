@@ -15,7 +15,7 @@ from torch import nn
 from transformers.integrations import is_deepspeed_zero3_enabled
 from typing import Any, Dict, List, Literal, Optional
 
-from swift.utils import get_env_args, get_packed_seq_params, is_deepspeed_enabled, to_float_dtype
+from swift.utils import get_env_args, get_logger, get_packed_seq_params, is_deepspeed_enabled, to_float_dtype
 from ..base import Template
 from ..constant import LLMTemplateType, MLLMTemplateType
 from ..register import register_template
@@ -25,6 +25,8 @@ from ..utils import Context, Word, findall
 from ..vision_utils import load_audio, load_batch, load_video_ovis2, load_video_ovis2_5
 from .llama import Llama3TemplateMeta
 from .utils import DEFAULT_SYSTEM, ChatmlTemplateMeta
+
+logger = get_logger()
 
 
 @dataclass
@@ -277,9 +279,17 @@ class Qwen2AudioTemplate(Template):
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = super()._encode(inputs)
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if inputs.audios:
             audios = load_batch(inputs.audios, load_func=partial(load_audio, sampling_rate=sampling_rate))
             audio_inputs = self.processor.feature_extractor(
@@ -503,7 +513,7 @@ class Qwen2VLTemplate(Template):
         if 'position_ids' in res and self.is_training:
             position_ids = res['position_ids']
             res['position_ids'] = position_ids[1:]
-            res['text_position_ids'] = text_position_ids = position_ids[0]
+            res['text_position_ids'] = text_position_ids = position_ids[0].to(torch.int64)
             if self.transformers_version >= version.parse('4.53.0.dev') and text_position_ids.shape[0] == 1:
                 # https://github.com/huggingface/transformers/pull/40194
                 res.update(get_packed_seq_params(text_position_ids))
@@ -712,11 +722,6 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
         elif self.version == 'omni_v3':
             from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessorKwargs
             default = Qwen3OmniMoeProcessorKwargs._defaults
-            # Fix: WhisperFeatureExtractor defaults to truncation=True, which silently
-            # truncates audio longer than 30s. Qwen3 Omni supports variable-length audio,
-            # so we must disable truncation. See: huggingface/transformers#41473
-            default.setdefault('audio_kwargs', {})
-            default['audio_kwargs']['truncation'] = False
         self.seconds_per_chunk = default['videos_kwargs']['seconds_per_chunk']
         self.position_id_per_seconds = default['videos_kwargs']['position_id_per_seconds']
         self.use_audio_in_video = get_env_args('use_audio_in_video', bool, False)
@@ -750,9 +755,17 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                     inputs: StdTemplateInputs) -> List[Context]:
         from qwen_omni_utils import fetch_image, fetch_video
         kwargs = {'image_patch_size': self.processor.image_processor.patch_size} if self.version == 'omni_v3' else {}
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if self.mode == 'vllm':
             # https://github.com/modelscope/ms-swift/issues/8445
             inputs.mm_processor_kwargs['do_resize'] = False
@@ -774,8 +787,10 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             video_inputs = {'video': video, **inputs.chat_template_kwargs}
             if isinstance(video, list):  # image list
                 from qwen_omni_utils import vision_process
-                video_inputs['sample_fps'] = vision_process.FPS
-            _video = fetch_video(video_inputs, **kwargs)
+                video_inputs.setdefault('fps', vision_process.FPS)
+                video_inputs['sample_fps'] = video_inputs['fps']
+            _video, video_sample_fps = fetch_video(video_inputs, return_video_sample_fps=True, **kwargs)
+            inputs.mm_processor_kwargs.setdefault('fps', []).append(float(video_sample_fps))
             if isinstance(_video, torch.Tensor):
                 _video = _video.to(torch.uint8)
             inputs.videos[index] = _video
@@ -783,6 +798,12 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                 if isinstance(video, list):  # image list
                     raise ValueError('image list as video input does not support use_audio_in_video')
                 audio = load_audio(video, sampling_rate)
+                video_start = inputs.chat_template_kwargs.get('video_start')
+                video_end = inputs.chat_template_kwargs.get('video_end')
+                if video_start is not None or video_end is not None:
+                    start_idx = int(round(max(0.0, float(video_start or 0.0)) * sampling_rate))
+                    end_idx = None if video_end is None else int(round(max(0.0, float(video_end)) * sampling_rate))
+                    audio = audio[start_idx:end_idx]
                 if self.mode != 'vllm':
                     inputs.audios.insert(inputs.audio_idx, (audio, 'video'))
                 else:
@@ -863,17 +884,61 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             else:
                 video_audios_mask.append(False)
         video_audios_mask = torch.tensor(video_audios_mask)
-        do_resize = self.version == 'omni_v3'
+        # Both omni_v2_5 and omni_v3 already resized images/videos in replace_tag with the exact patch_size.
+        do_resize = False
+        fe = getattr(processor, 'feature_extractor', None)
+        n_fft = int(getattr(fe, 'n_fft', 400) or 400)
+        hop_length = int(getattr(fe, 'hop_length', 160) or 160)
+        min_stft_len = n_fft // 2 + 1
+        if self.version == 'omni_v3':
+            min_safe_len = ((max(min_stft_len, 2 * hop_length) + hop_length - 1) // hop_length) * hop_length
+        else:
+            min_safe_len = max(min_stft_len, 2 * hop_length + 1)
+        if inputs.audios:
+            for idx_a, wav in enumerate(inputs.audios):
+                if isinstance(wav, np.ndarray):
+                    if len(wav) == 0:
+                        logger.warning(
+                            f'Encountered empty (0-sample) audio at index {idx_a}; padding to {min_safe_len} silent '
+                            'samples to preserve audio placeholder alignment.'
+                        )
+                        inputs.audios[idx_a] = np.zeros(min_safe_len, dtype=np.float32)
+                    elif len(wav) < min_safe_len:
+                        inputs.audios[idx_a] = np.pad(wav, (0, min_safe_len - len(wav)), mode='constant')
+        audio_kwargs: Dict[str, Any] = {'truncation': False}
+        if self.version == 'omni_v2_5' and inputs.audios:
+            max_audio_len = max((len(a) for a in inputs.audios if hasattr(a, '__len__')), default=0)
+            if max_audio_len > 0:
+                target_len = max(max_audio_len + n_fft // 2, n_fft)
+                audio_kwargs['max_length'] = ((target_len + hop_length - 1) // hop_length) * hop_length
+        fps_list = inputs.mm_processor_kwargs.get('fps') if inputs.videos else None
+        extra_proc_kwargs: Dict[str, Any] = {'audio_kwargs': audio_kwargs}
+        if fps_list:
+            extra_proc_kwargs['fps'] = float(fps_list[0])
         media_inputs = processor(
             text='',
             audio=inputs.audios or None,
             images=inputs.images or None,
             videos=inputs.videos or None,
             do_resize=do_resize,
-            return_tensors='pt')
+            return_tensors='pt',
+            **extra_proc_kwargs)
         media_inputs.pop('input_ids')
         media_inputs.pop('attention_mask')
+        orig_vspg = media_inputs.get('video_second_per_grid')
+        if orig_vspg is not None:
+            orig_vspg = orig_vspg.detach().clone().float() if isinstance(orig_vspg, torch.Tensor) else torch.tensor(orig_vspg, dtype=torch.float32)
         media_inputs = to_float_dtype(media_inputs, self.model_info.torch_dtype)
+        # Preserve exact FP32 per-video `video_second_per_grid` AFTER `to_float_dtype` (avoid BF16 drift).
+        if inputs.videos and fps_list and len(fps_list) == len(inputs.videos):
+            video_proc = getattr(processor, 'video_processor', None) or getattr(processor, 'image_processor', None)
+            temporal_patch_size = int(getattr(video_proc, 'temporal_patch_size', 2))
+            media_inputs['video_second_per_grid'] = torch.tensor(
+                [float(temporal_patch_size) / float(f) for f in fps_list],
+                dtype=torch.float32,
+            )
+        elif orig_vspg is not None:
+            media_inputs['video_second_per_grid'] = orig_vspg
         input_ids = encoded['input_ids']
         labels = encoded['labels']
         loss_scale = encoded.get('loss_scale', None)
@@ -1002,22 +1067,22 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             audio_feature_lengths,
             video_second_per_grid,
         )
-        if torch.is_floating_point(position_ids):
-            position_ids = position_ids.to(torch.int64)
         return {'position_ids': self._concat_text_position_ids(position_ids)}
 
     def _data_collator_mm_data(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         res = super()._data_collator_mm_data(batch)
-        video_second_per_grid = self.gather_list(batch, 'video_second_per_grid')
-        if video_second_per_grid:
-            res['video_second_per_grid'] = video_second_per_grid
+        video_second_per_grid = self.concat_tensor(batch, 'video_second_per_grid', 0)
+        if video_second_per_grid is not None:
+            res['video_second_per_grid'] = video_second_per_grid.float()
+        if res.get('video_grid_thw') is not None:
+            res['use_audio_in_video'] = bool(self.use_audio_in_video)
         input_features = [b['input_features'] for b in batch if b.get('input_features') is not None]
         feature_attention_mask = [
             b['feature_attention_mask'] for b in batch if b.get('feature_attention_mask') is not None
         ]
         if input_features:
-            if self.version == 'omni_v3':
-                max_length = max(input_feature.shape[-1] for input_feature in input_features)
+            max_length = max(input_feature.shape[-1] for input_feature in input_features)
+            if any(input_feature.shape[-1] != max_length for input_feature in input_features):
                 for i, input_feature in enumerate(input_features):
                     mask = feature_attention_mask[i]
                     input_features[i] = F.pad(input_feature, (0, max_length - input_feature.shape[-1]))
@@ -1072,9 +1137,17 @@ class Qwen3ASRTemplate(Template):
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = super()._encode(inputs)
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if inputs.audios:
             audios = load_batch(inputs.audios, load_func=partial(load_audio, sampling_rate=sampling_rate))
             audio_inputs = self.processor.feature_extractor(
