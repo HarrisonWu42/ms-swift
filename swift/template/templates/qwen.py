@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import inspect
 import json
 import numpy as np
 import os
@@ -15,7 +14,7 @@ from torch import nn
 from transformers.integrations import is_deepspeed_zero3_enabled
 from typing import Any, Dict, List, Literal, Optional
 
-from swift.utils import get_env_args, get_packed_seq_params, is_deepspeed_enabled, to_float_dtype
+from swift.utils import get_env_args, get_logger, get_packed_seq_params, is_deepspeed_enabled, to_float_dtype
 from ..base import Template
 from ..constant import LLMTemplateType, MLLMTemplateType
 from ..register import register_template
@@ -25,6 +24,8 @@ from ..utils import Context, Word, findall
 from ..vision_utils import load_audio, load_batch, load_video_ovis2, load_video_ovis2_5
 from .llama import Llama3TemplateMeta
 from .utils import DEFAULT_SYSTEM, ChatmlTemplateMeta
+
+logger = get_logger()
 
 
 @dataclass
@@ -277,9 +278,17 @@ class Qwen2AudioTemplate(Template):
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = super()._encode(inputs)
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if inputs.audios:
             audios = load_batch(inputs.audios, load_func=partial(load_audio, sampling_rate=sampling_rate))
             audio_inputs = self.processor.feature_extractor(
@@ -503,7 +512,7 @@ class Qwen2VLTemplate(Template):
         if 'position_ids' in res and self.is_training:
             position_ids = res['position_ids']
             res['position_ids'] = position_ids[1:]
-            res['text_position_ids'] = text_position_ids = position_ids[0]
+            res['text_position_ids'] = text_position_ids = position_ids[0].to(torch.int64)
             if self.transformers_version >= version.parse('4.53.0.dev') and text_position_ids.shape[0] == 1:
                 # https://github.com/huggingface/transformers/pull/40194
                 res.update(get_packed_seq_params(text_position_ids))
@@ -697,6 +706,28 @@ def trim_audio_to_hop_length(x: np.ndarray, hop_length: int) -> np.ndarray:
     return x
 
 
+def _inclusive_video_end(path, end):
+    """Map [start, end) to the last PTS before end, including torchvision fallback."""
+    from fractions import Fraction
+    from math import ceil
+
+    # TorchCodec/decord include floor(end * FPS). Torchvision also includes
+    # its end, but rounds UP to a stream tick, cancelling a float nextafter.
+    if isinstance(path, str):
+        local = path.removeprefix('file://')
+        if os.path.isfile(local):
+            try:
+                import av
+
+                with av.open(local) as container:
+                    tick = container.streams.video[0].time_base
+                if tick:
+                    return (ceil(Fraction(str(end)) / tick) - 1) * tick
+            except (ImportError, OSError, ValueError, IndexError) as exc:
+                logger.warning(f'Cannot probe video time base for {local}: {exc}. Using a float end bound.')
+    return np.nextafter(float(end), -np.inf)
+
+
 def _av_chunk_ranges(token_indices, tokens_per_chunk, remove_index=0):
     """Include empty two-second windows when a sampled grid skips a window."""
     times = token_indices - remove_index
@@ -720,11 +751,6 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
         elif self.version == 'omni_v3':
             from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessorKwargs
             default = Qwen3OmniMoeProcessorKwargs._defaults
-            # Fix: WhisperFeatureExtractor defaults to truncation=True, which silently
-            # truncates audio longer than 30s. Qwen3 Omni supports variable-length audio,
-            # so we must disable truncation. See: huggingface/transformers#41473
-            default.setdefault('audio_kwargs', {})
-            default['audio_kwargs']['truncation'] = False
         self.seconds_per_chunk = default['videos_kwargs']['seconds_per_chunk']
         self.position_id_per_seconds = default['videos_kwargs']['position_id_per_seconds']
         self.use_audio_in_video = get_env_args('use_audio_in_video', bool, False)
@@ -758,14 +784,20 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                     inputs: StdTemplateInputs) -> List[Context]:
         from qwen_omni_utils import fetch_image, fetch_video
         kwargs = {'image_patch_size': self.processor.image_processor.patch_size} if self.version == 'omni_v3' else {}
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
-        if (self.version == 'omni_v2_5' and self.mode != 'vllm'
-                and (media_type == 'audio' or (media_type == 'video' and self.use_audio_in_video))
-                and sampling_rate != self.processor.feature_extractor.sampling_rate):
-            raise ValueError(f'{media_type} clip {index}: sampling_rate={sampling_rate} conflicts with '
-                             f'processor sampling_rate={self.processor.feature_extractor.sampling_rate}')
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            if get_env_args('strict_audio_sampling_rate', bool, False):
+                raise ValueError(f'{media_type} clip {index}: sampling_rate={sampling_rate} conflicts with '
+                                 f'processor sampling_rate={target_sr}')
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if self.mode == 'vllm':
             # https://github.com/modelscope/ms-swift/issues/8445
             inputs.mm_processor_kwargs['do_resize'] = False
@@ -787,22 +819,21 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             video_inputs = {'video': video, **inputs.chat_template_kwargs}
             if isinstance(video, list):  # image list
                 from qwen_omni_utils import vision_process
-                video_inputs['sample_fps'] = vision_process.FPS
-            if self.version == 'omni_v2_5' and self.mode != 'vllm':
-                start = video_inputs.get('video_start') or 0
-                end = video_inputs.get('video_end')
-                if self.use_audio_in_video:
-                    if start < 0 or (end is not None and end <= start):
-                        raise ValueError(f'Video {index}: invalid time interval [{start}, {end})')
-                    if end is not None:
-                        # The video decoder includes its last frame. Audio uses [start, end).
-                        video_inputs['video_end'] = np.nextafter(float(end), -np.inf)
-                _video, fps = fetch_video(video_inputs, return_video_sample_fps=True, **kwargs)
-                if not np.isfinite(fps) or fps <= 0:
-                    raise ValueError(f'Video {index}: invalid sampled fps={fps}')
-                inputs.extra_kwargs.setdefault('_omni25_sample_fps', []).append(float(fps))
-            else:
-                _video = fetch_video(video_inputs, **kwargs)
+                video_inputs.setdefault('fps', vision_process.FPS)
+                video_inputs['sample_fps'] = video_inputs['fps']
+            start = float(video_inputs.get('video_start') or 0.)
+            end = video_inputs.get('video_end')
+            if end is not None:
+                end = float(end)
+            if not np.isfinite(start) or start < 0 or (end is not None and (not np.isfinite(end) or end <= start)):
+                raise ValueError(f'Video {index}: invalid time interval [{start}, {end})')
+            if end is not None:
+                # The video decoder includes the endpoint. Keep the original end for audio.
+                video_inputs['video_end'] = _inclusive_video_end(video, end)
+            _video, video_sample_fps = fetch_video(video_inputs, return_video_sample_fps=True, **kwargs)
+            if not np.isfinite(video_sample_fps) or video_sample_fps <= 0:
+                raise ValueError(f'Video {index}: invalid sampled fps={video_sample_fps}')
+            inputs.mm_processor_kwargs.setdefault('fps', []).append(float(video_sample_fps))
             if isinstance(_video, torch.Tensor):
                 _video = _video.to(torch.uint8)
             inputs.videos[index] = _video
@@ -810,8 +841,9 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
                 if isinstance(video, list):  # image list
                     raise ValueError('image list as video input does not support use_audio_in_video')
                 audio = load_audio(video, sampling_rate)
-                if self.version == 'omni_v2_5' and self.mode != 'vllm':
-                    audio = audio[int(start * sampling_rate):None if end is None else int(end * sampling_rate)]
+                start_idx = round(start * sampling_rate)
+                end_idx = None if end is None else round(end * sampling_rate)
+                audio = audio[start_idx:end_idx]
                 if self.mode != 'vllm':
                     inputs.audios.insert(inputs.audio_idx, (audio, 'video'))
                 else:
@@ -901,24 +933,44 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             else:
                 video_audios_mask.append(False)
         video_audios_mask = torch.tensor(video_audios_mask)
-        do_resize = self.version == 'omni_v3'
-        processor_kwargs = {}
         omni25 = self.version == 'omni_v2_5'
-        if omni25:
-            sample = inputs.extra_kwargs.get('id', inputs.extra_kwargs.get('sample_id', '<unknown>'))
-        if omni25 and inputs.audios:
-            extractor = processor.feature_extractor
-            hop = extractor.hop_length
-            for i, wave in enumerate(inputs.audios):
-                if np.ndim(wave) != 1 or not len(wave):
-                    raise ValueError(f'Sample {sample} clip {i}: expected nonempty mono audio, got {np.shape(wave)}')
-                if len(wave) <= 2 * hop:
-                    raise ValueError(f'Sample {sample} clip {i}: need at least {2 * hop + 1} samples '
-                                     f'for one audio token, got {len(wave)}')
-            # Omni forces padding to max_length. Disable truncation and use one hop-aligned width per call.
-            required = max(extractor.n_samples, max(map(len, inputs.audios)))
-            capacity = (required + hop - 1) // hop * hop
-            processor_kwargs['audio_kwargs'] = {'max_length': capacity, 'truncation': False}
+        metadata = getattr(inputs, 'extra_kwargs', {})
+        sample = metadata.get('id', metadata.get('sample_id', '<unknown>'))
+        # Both omni_v2_5 and omni_v3 already resized images/videos in replace_tag with the exact patch_size.
+        do_resize = False
+        fe = getattr(processor, 'feature_extractor', None)
+        n_fft = int(getattr(fe, 'n_fft', 400) or 400)
+        hop_length = int(getattr(fe, 'hop_length', 160) or 160)
+        min_stft_len = n_fft // 2 + 1
+        if self.version == 'omni_v3':
+            min_safe_len = ((max(min_stft_len, 2 * hop_length) + hop_length - 1) // hop_length) * hop_length
+        else:
+            min_safe_len = max(min_stft_len, 2 * hop_length + 1)
+        if inputs.audios:
+            for idx_a, wav in enumerate(inputs.audios):
+                if isinstance(wav, np.ndarray):
+                    if wav.ndim != 1:
+                        raise ValueError(f'Sample {sample} clip {idx_a}: expected mono audio, got {wav.shape}')
+                    if len(wav) == 0:
+                        logger.warning(
+                            f'Encountered empty (0-sample) audio at index {idx_a}; padding to {min_safe_len} silent '
+                            'samples to preserve audio placeholder alignment.'
+                        )
+                        inputs.audios[idx_a] = np.zeros(min_safe_len, dtype=np.float32)
+                    elif len(wav) < min_safe_len:
+                        inputs.audios[idx_a] = np.pad(wav, (0, min_safe_len - len(wav)), mode='constant')
+        audio_kwargs: Dict[str, Any] = {'truncation': False}
+        if self.version == 'omni_v2_5' and inputs.audios:
+            max_audio_len = max((len(a) for a in inputs.audios if hasattr(a, '__len__')), default=0)
+            if max_audio_len > 0:
+                target_len = max(max_audio_len + n_fft // 2, n_fft)
+                audio_kwargs['max_length'] = ((target_len + hop_length - 1) // hop_length) * hop_length
+        fps_list = inputs.mm_processor_kwargs.get('fps') if inputs.videos else None
+        if inputs.videos and (not fps_list or len(fps_list) != len(inputs.videos)):
+            raise ValueError(f'Sample {sample}: expected one sampled fps per video, got {fps_list}')
+        extra_proc_kwargs: Dict[str, Any] = {'audio_kwargs': audio_kwargs.copy()}
+        if fps_list:
+            extra_proc_kwargs['fps'] = float(fps_list[0])
         media_inputs = processor(
             text='',
             audio=inputs.audios or None,
@@ -926,30 +978,34 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             videos=inputs.videos or None,
             do_resize=do_resize,
             return_tensors='pt',
-            **processor_kwargs)
+            **extra_proc_kwargs)
         if omni25 and inputs.audios:
             self._check_audio_pair(media_inputs, sample)
             mask = media_inputs['feature_attention_mask']
-            expected = (len(inputs.audios), capacity // hop)
+            expected = (len(inputs.audios), audio_kwargs['max_length'] // hop_length)
             if mask.shape != expected:
                 raise ValueError(f'Sample {sample}: expected feature_attention_mask {expected}, got {mask.shape}')
             positions = torch.arange(mask.shape[1], device=mask.device)
             for i, wave in enumerate(inputs.audios):
-                frames = (len(wave) + hop - 1) // hop
+                frames = (len(wave) + hop_length - 1) // hop_length
                 if not torch.equal(mask[i], positions < frames):
                     raise ValueError(f'Sample {sample} clip {i}: expected {frames} consecutive valid frames '
                                      f'from the left, got {mask[i].sum().item()} valid frames')
         media_inputs.pop('input_ids')
         media_inputs.pop('attention_mask')
         media_inputs = to_float_dtype(media_inputs, self.model_info.torch_dtype)
-        if omni25 and inputs.videos:
-            # The processor saw empty text. Set every grid interval before Swift
-            # expands <|VIDEO|>, keeping the same float32 values for get_rope_index.
-            fps = inputs.extra_kwargs.pop('_omni25_sample_fps', [])
-            if len(fps) != len(inputs.videos) or len(fps) != len(media_inputs['video_grid_thw']):
-                raise ValueError(f'Sample {sample}: expected one sampled fps per video, got {fps}')
-            patch = processor.video_processor.temporal_patch_size
-            media_inputs['video_second_per_grid'] = torch.tensor([patch / f for f in fps], dtype=torch.float32)
+        # Swift expands placeholders after feature extraction. Restore each clock first.
+        if inputs.videos:
+            # Keep the choice made during expansion even for cached, pre-encoded rows.
+            media_inputs['use_audio_in_video'] = bool(self.use_audio_in_video)
+            if len(media_inputs['video_grid_thw']) != len(fps_list):
+                raise ValueError(f'Sample {sample}: sampled FPS count does not match video grids')
+            video_proc = getattr(processor, 'video_processor', None) or getattr(processor, 'image_processor', None)
+            temporal_patch_size = int(getattr(video_proc, 'temporal_patch_size', 2))
+            media_inputs['video_second_per_grid'] = torch.tensor(
+                [float(temporal_patch_size) / float(f) for f in fps_list],
+                dtype=torch.float32,
+            )
         input_ids = encoded['input_ids']
         labels = encoded['labels']
         loss_scale = encoded.get('loss_scale', None)
@@ -1102,8 +1158,6 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
             audio_feature_lengths,
             video_second_per_grid,
         )
-        if torch.is_floating_point(position_ids):
-            position_ids = position_ids.to(torch.int64)
         if joint_forward:
             # Direct forward uses these positions. HF generation recomputes
             # them and still needs the original per-video intervals.
@@ -1111,24 +1165,28 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
         return {'position_ids': self._concat_text_position_ids(position_ids)}
 
     def _data_collator_mm_data(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+        for i, row in enumerate(batch):
+            # One flag controls all video placeholders in get_rope_index and generate.
+            if (row.get('video_grid_thw') is not None and 'use_audio_in_video' in row
+                    and row['use_audio_in_video'] != self.use_audio_in_video):
+                raise ValueError(f'Sample {i}: use_audio_in_video differs from the template used for collation')
         res = super()._data_collator_mm_data(batch)
-        video_second_per_grid = self.gather_list(batch, 'video_second_per_grid')
-        if video_second_per_grid:
-            res['video_second_per_grid'] = video_second_per_grid
-        if self.version == 'omni_v2_5':
-            for i, row in enumerate(batch):
-                if row.get('input_features') is not None or row.get('feature_attention_mask') is not None:
-                    self._check_audio_pair(row, i)
+        video_second_per_grid = self.concat_tensor(batch, 'video_second_per_grid', 0)
+        if video_second_per_grid is not None:
+            res['video_second_per_grid'] = video_second_per_grid.float()
+        if res.get('video_grid_thw') is not None:
+            res['use_audio_in_video'] = bool(self.use_audio_in_video)
+        for i, row in enumerate(batch):
+            if row.get('input_features') is not None or row.get('feature_attention_mask') is not None:
+                self._check_audio_pair(row, i)
         input_features = [b['input_features'] for b in batch if b.get('input_features') is not None]
         feature_attention_mask = [
             b['feature_attention_mask'] for b in batch if b.get('feature_attention_mask') is not None
         ]
         if input_features:
-            if self.version in ('omni_v2_5', 'omni_v3'):
-                max_length = max(input_feature.shape[-1] for input_feature in input_features)
+            max_length = max(input_feature.shape[-1] for input_feature in input_features)
+            if any(input_feature.shape[-1] != max_length for input_feature in input_features):
                 for i, input_feature in enumerate(input_features):
-                    if self.version == 'omni_v2_5' and input_feature.shape[-1] == max_length:
-                        continue
                     mask = feature_attention_mask[i]
                     input_features[i] = F.pad(input_feature, (0, max_length - input_feature.shape[-1]))
                     feature_attention_mask[i] = F.pad(mask, (0, max_length - mask.shape[-1]))
@@ -1138,7 +1196,7 @@ class Qwen2_5OmniTemplate(Qwen2_5VLTemplate):
 
     def generate(self, model, *args, **kwargs):
         if kwargs.get('video_grid_thw') is not None:
-            kwargs['use_audio_in_video'] = self.use_audio_in_video
+            kwargs.setdefault('use_audio_in_video', self.use_audio_in_video)
         if self.version == 'omni_v2_5' and kwargs.get('use_audio_in_video'):
             thinker = self.get_base_model(model).thinker
             original = vars(thinker).get('get_chunked_index')
@@ -1193,9 +1251,17 @@ class Qwen3ASRTemplate(Template):
 
     def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
         encoded = super()._encode(inputs)
+        fe = getattr(self.processor, 'feature_extractor', None)
+        target_sr = int(getattr(fe, 'sampling_rate', None) or self.sampling_rate)
         sampling_rate = inputs.chat_template_kwargs.get('sampling_rate')
         if sampling_rate is None:
-            sampling_rate = self.sampling_rate
+            sampling_rate = target_sr
+        elif int(sampling_rate) != target_sr:
+            logger.warning(
+                f'Requested audio sampling_rate={sampling_rate} differs from processor feature_extractor '
+                f'sampling_rate={target_sr}; resampling to {target_sr} Hz to preserve audio timescale.'
+            )
+            sampling_rate = target_sr
         if inputs.audios:
             audios = load_batch(inputs.audios, load_func=partial(load_audio, sampling_rate=sampling_rate))
             audio_inputs = self.processor.feature_extractor(
